@@ -1,5 +1,5 @@
 import React from 'react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarDays,
   Check,
@@ -8,10 +8,13 @@ import {
   Clapperboard,
   Copy,
   Film,
+  Mail,
+  MessageCircle,
   MapPin,
   Pencil,
   Plus,
   Printer,
+  Send,
   Share2,
   Trash2,
   Users,
@@ -35,8 +38,11 @@ import {
 function App() {
   const [sheet, setSheet] = useState(loadSheet);
   const [view, setView] = useState('editor');
-  const [sharedSheet, setSharedSheet] = useState(() => readSharedSheet(window.location.hash));
+  const [sharedSheet, setSharedSheet] = useState(null);
+  const [sharedStatus, setSharedStatus] = useState(window.location.hash ? 'loading' : 'idle');
   const [toast, setToast] = useState('');
+  const [shareData, setShareData] = useState(null);
+  const sharedLoadRef = useRef(0);
 
   useEffect(() => {
     if (window.location.hash || sharedSheet) return;
@@ -48,9 +54,34 @@ function App() {
   }, [sheet, sharedSheet]);
 
   useEffect(() => {
-    const onHashChange = () => setSharedSheet(readSharedSheet(window.location.hash));
+    async function onHashChange() {
+      const requestId = ++sharedLoadRef.current;
+      const hash = window.location.hash;
+      if (!hash) {
+        setSharedSheet(null);
+        setSharedStatus('idle');
+        return;
+      }
+
+      setSharedStatus('loading');
+      try {
+        const result = await readSharedSheet(hash);
+        if (requestId !== sharedLoadRef.current) return;
+        setSharedSheet(result);
+        setSharedStatus(result ? 'ready' : 'invalid');
+      } catch {
+        if (requestId !== sharedLoadRef.current) return;
+        setSharedSheet(null);
+        setSharedStatus('invalid');
+      }
+    }
+
     window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
+    onHashChange();
+    return () => {
+      sharedLoadRef.current += 1;
+      window.removeEventListener('hashchange', onHashChange);
+    };
   }, []);
 
   useEffect(() => {
@@ -107,15 +138,38 @@ function App() {
 
   async function shareSheet(sheetToShare) {
     try {
-      const url = createShareUrl(sheetToShare);
-      await copyToClipboard(url);
-      setToast('Link copied');
+      const url = await createShareUrl(sheetToShare);
+      const date = formatDate(sheetToShare.shootDate) || 'your shoot day';
+      const location = sheetToShare.location || 'the location';
+      const text = `Call sheet for ${date} at ${location}.`;
+      if (navigator.share) {
+        await navigator.share({ title: 'Calltime — Film Call Sheet', text, url });
+        setShareData(null);
+      } else {
+        setShareData({
+          url,
+          title: 'Calltime — Film Call Sheet',
+          text,
+          message: `${text} Open it here: ${url}`,
+        });
+      }
     } catch (error) {
+      if (error?.name === 'AbortError') return;
       if (error?.name === 'NotAllowedError') {
         setToast('Clipboard access was denied. Check your browser permissions.');
       } else {
         setToast(error?.message || 'Could not create a share link.');
       }
+    }
+  }
+
+  async function copyShareLink(url) {
+    try {
+      await copyToClipboard(url);
+      setShareData(null);
+      setToast('Link copied');
+    } catch (error) {
+      setToast(error?.message || 'Could not copy the share link.');
     }
   }
 
@@ -129,13 +183,19 @@ function App() {
   }
 
   function leaveSharedView() {
+    sharedLoadRef.current += 1;
     window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
     setSheet(loadSheet());
     setSharedSheet(null);
+    setSharedStatus('idle');
     setView('editor');
   }
 
-  if (window.location.hash && !sharedSheet) {
+  if (sharedStatus === 'loading') {
+    return <div className="shared-loading" role="status">Loading shared call sheet…</div>;
+  }
+
+  if (sharedStatus === 'invalid') {
     return <InvalidShare onBack={leaveSharedView} />;
   }
 
@@ -174,6 +234,9 @@ function App() {
             shared={Boolean(sharedSheet)}
             onBack={sharedSheet ? leaveSharedView : () => setView('editor')}
             onShare={() => shareSheet(displayedSheet)}
+            shareData={shareData}
+            onCloseShare={() => setShareData(null)}
+            onCopyShare={() => copyShareLink(shareData.url)}
             onCopyText={() => copySheetText(displayedSheet)}
           />
         )}
@@ -193,8 +256,10 @@ function Editor({ sheet, updateDetails, saveEntry, deleteEntry, onPreview }) {
           <p>Set the day, line up your scenes, and get everyone on the same call.</p>
         </div>
         <ShootDetails sheet={sheet} onChange={updateDetails} />
-        <SceneManager scenes={sheet.scenes} onSave={(entry) => saveEntry('scene', entry)} onDelete={(id) => deleteEntry('scene', id)} />
-        <CastManager cast={sheet.cast} onSave={(entry) => saveEntry('cast', entry)} onDelete={(id) => deleteEntry('cast', id)} />
+        <div className="management-grid">
+          <SceneManager scenes={sheet.scenes} onSave={(entry) => saveEntry('scene', entry)} onDelete={(id) => deleteEntry('scene', id)} />
+          <CastManager cast={sheet.cast} onSave={(entry) => saveEntry('cast', entry)} onDelete={(id) => deleteEntry('cast', id)} />
+        </div>
         <button className="button button-primary mobile-preview-button" onClick={onPreview}>
           See call sheet preview <ChevronLeft size={16} className="arrow-right" />
         </button>
@@ -422,11 +487,42 @@ function EmptyState({ icon, text }) {
   return <div className="empty-state"><span>{icon}</span><p>{text}</p></div>;
 }
 
-function CallSheetPreview({ sheet, shared, onBack, onShare, onCopyText }) {
+function CallSheetPreview({ sheet, shared, onBack, onShare, shareData, onCloseShare, onCopyShare, onCopyText }) {
+  const shareControlRef = useRef(null);
+  const shareButtonRef = useRef(null);
   const scenes = sortScenes(sheet.scenes);
   const cast = sortCast(sheet.cast);
   const date = formatDate(sheet.shootDate);
   const hasDetails = sheet.shootDate || sheet.location || sheet.generalCallTime;
+
+  useEffect(() => {
+    if (!shareData) return undefined;
+    function handlePointerDown(event) {
+      if (!shareControlRef.current?.contains(event.target)) onCloseShare();
+    }
+    function handleKeyDown(event) {
+      if (event.key === 'Escape') {
+        onCloseShare();
+        shareButtonRef.current?.focus();
+      }
+    }
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [shareData, onCloseShare]);
+
+  const whatsappUrl = shareData
+    ? `https://wa.me/?text=${encodeURIComponent(shareData.message)}`
+    : '';
+  const telegramUrl = shareData
+    ? `https://t.me/share/url?url=${encodeURIComponent(shareData.url)}&text=${encodeURIComponent(shareData.text)}`
+    : '';
+  const emailUrl = shareData
+    ? `mailto:?subject=${encodeURIComponent(shareData.title)}&body=${encodeURIComponent(shareData.message)}`
+    : '';
 
   return (
     <div className="preview-page">
@@ -434,7 +530,30 @@ function CallSheetPreview({ sheet, shared, onBack, onShare, onCopyText }) {
         {!shared && <button className="back-link" onClick={onBack}><ChevronLeft size={17} /> Back to editor</button>}
         <div className="preview-toolbar-right">
           {!shared && <span className="preview-label"><span className="live-dot" /> LIVE PREVIEW</span>}
-          <button className="button button-outline button-small" onClick={onShare}><Share2 size={15} /> Share</button>
+          <div className="share-control no-print" ref={shareControlRef}>
+            <button
+              className="button button-outline button-small"
+              onClick={onShare}
+              ref={shareButtonRef}
+              aria-haspopup="dialog"
+              aria-expanded={Boolean(shareData)}
+              aria-controls="share-popover"
+            >
+              <Share2 size={15} /> Share
+            </button>
+            {shareData && (
+              <div className="share-popover" id="share-popover" role="dialog" aria-label="Share call sheet">
+                <strong>Share call sheet</strong>
+                <a href={whatsappUrl} target="_blank" rel="noreferrer"><MessageCircle size={16} /> WhatsApp</a>
+                <a href={telegramUrl} target="_blank" rel="noreferrer"><Send size={16} /> Telegram</a>
+                <a href={emailUrl}><Mail size={16} /> Email</a>
+                <button onClick={onCopyShare}><Copy size={16} /> Copy link</button>
+                {shareData.url.length > 2000 && (
+                  <p className="share-note">This link is long; some apps may truncate it.</p>
+                )}
+              </div>
+            )}
+          </div>
           <button className="button button-outline button-small" onClick={onCopyText}><Copy size={15} /> Copy as text</button>
           <button className="button button-primary button-small" onClick={() => window.print()}><Printer size={15} /> Print</button>
         </div>

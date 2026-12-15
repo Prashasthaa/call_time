@@ -9,6 +9,35 @@ import {
   validateScene,
 } from './utils.js';
 
+const sharedSample = {
+  shootDate: '2026-12-15',
+  location: 'ಬೆಂಗಳೂರು Film City',
+  generalCallTime: '07:00',
+  scenes: [
+    { id: 'scene-old-1', number: '12A', description: 'ಬೆಳಗಿನ ದೃಶ್ಯ 🎬 — opening shot', time: '08:00' },
+    { id: 'scene-old-2', number: '14', description: 'Interior conversation — take two', time: '10:30' },
+  ],
+  cast: [
+    { id: 'cast-old-1', name: 'ಮೀರಾ शर्मा 🎥', character: 'Lead', callTime: '07:00' },
+    { id: 'cast-old-2', name: 'Arjun', character: 'Friend', callTime: '07:30' },
+  ],
+};
+
+function encodeLegacyToken(sheet) {
+  const bytes = new TextEncoder().encode(JSON.stringify(sheet));
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function withoutIds(sheet) {
+  return {
+    ...sheet,
+    scenes: sheet.scenes.map(({ id, ...scene }) => scene),
+    cast: sheet.cast.map(({ id, ...member }) => member),
+  };
+}
+
 describe('call sheet utilities', () => {
   it('sorts scenes and cast by time, then scene number or name for ties', () => {
     expect(sortScenes([
@@ -39,17 +68,29 @@ describe('call sheet utilities', () => {
     expect(validateCast({ name: 'ಮೀರಾ', character: 'Lead', callTime: '09:00' })).toBe('');
   });
 
-  it('round-trips Unicode call sheet data in a URL-safe token', () => {
-    const sheet = {
-      shootDate: '2026-12-14',
-      location: 'ಬೆಂಗಳೂರು',
-      generalCallTime: '07:00',
-      scenes: [{ id: 'scene-1', number: '1', description: 'ಬೆಳಗಿನ ದೃಶ್ಯ 🎬', time: '08:00' }],
-      cast: [{ id: 'cast-1', name: 'ಮೀರಾ शर्मा 🎥', character: 'Lead', callTime: '07:00' }],
-    };
-    const token = encodeSharedSheet(sheet);
-    expect(decodeSharedSheet(`#sheet=${token}`)).toEqual(sheet);
-    expect(decodeSharedSheet(`#sheet=${'x'.repeat(12001)}`)).toBeNull();
+  it('round-trips compact Unicode links and regenerates item ids', async () => {
+    const token = await encodeSharedSheet(sharedSample);
+    const decoded = await decodeSharedSheet(`#s=${token}`);
+    expect(withoutIds(decoded)).toEqual(withoutIds(sharedSample));
+    expect(decoded.scenes[0].id).not.toBe('scene-old-1');
+    expect(decoded.cast[0].id).not.toBe('cast-old-1');
+  });
+
+  it('continues to decode old #sheet links', async () => {
+    const oldToken = encodeLegacyToken(sharedSample);
+    expect(await decodeSharedSheet(`#sheet=${oldToken}`)).toEqual(sharedSample);
+  });
+
+  it('returns null for corrupt or excessively long share links', async () => {
+    expect(await decodeSharedSheet('#s=%%%')).toBeNull();
+    expect(await decodeSharedSheet('#sheet=not-json')).toBeNull();
+    expect(await decodeSharedSheet(`#s=${'x'.repeat(12001)}`)).toBeNull();
+  });
+
+  it('makes a sample share link less than 60% of the old link length', async () => {
+    const newLink = `https://calltime.example/#s=${await encodeSharedSheet(sharedSample)}`;
+    const oldLink = `https://calltime.example/#sheet=${encodeLegacyToken(sharedSample)}`;
+    expect(newLink.length).toBeLessThan(oldLink.length * 0.6);
   });
 
   it('formats a plain-text sheet with scenes and cast in time order', () => {
