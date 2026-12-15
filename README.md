@@ -2,6 +2,8 @@
 
 A lightweight, responsive call sheet editor for organizing shoot-day details, scene schedules, and cast call times. The editor saves automatically in the current browser; the clean, shareable call sheet can be previewed or printed.
 
+**Live app:** [call-time-tawny.vercel.app](https://call-time-tawny.vercel.app/)
+
 ## Features
 
 - Edit the shoot date, location, and general call time.
